@@ -30,6 +30,7 @@ public sealed class DurableFundingTests
     Assert.Equal(JsonValueKind.Null, pending.GetProperty("providerTransferId").ValueKind);
 
     await Process(host, pending.GetProperty("id").GetGuid());
+    // Simulate an at-least-once retry; posting must remain idempotent.
     await Process(host, pending.GetProperty("id").GetGuid());
 
     await using var scope = host.Factory.Services.CreateAsyncScope();
