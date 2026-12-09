@@ -25,7 +25,7 @@ public static class PaymentRoutes
 
     var paymentGroup = app.MapGroup("/v1/payments")
         .RequireAuthorization()
-        .RequireRateLimiting("payments")
+        .RequireRequestRateLimit(RequestRateLimit.Payments)
         .WithTags("Payments");
 
     paymentGroup.MapGet(
@@ -86,7 +86,7 @@ public static class PaymentRoutes
 
     var requestGroup = app.MapGroup("/v1/payment-requests")
         .RequireAuthorization()
-        .RequireRateLimiting("payments")
+        .RequireRequestRateLimit(RequestRateLimit.Payments)
         .WithTags("Payment requests");
 
     requestGroup.MapGet(

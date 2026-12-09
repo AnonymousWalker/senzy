@@ -39,7 +39,7 @@ public static class TelemetryRoutes
           return Results.Accepted();
         })
         .RequireAuthorization()
-        .RequireRateLimiting("telemetry")
+        .RequireRequestRateLimit(RequestRateLimit.Telemetry)
         .WithName("RecordTelemetry")
         .WithTags("Telemetry")
         .Produces(202)

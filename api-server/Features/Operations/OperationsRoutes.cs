@@ -13,7 +13,7 @@ public static class OperationsRoutes
   {
     var group = app.MapGroup("/v1/operations")
         .RequireAuthorization()
-        .RequireRateLimiting("payments")
+        .RequireRequestRateLimit(RequestRateLimit.Payments)
         .WithTags("Operations");
 
     group.MapGet(

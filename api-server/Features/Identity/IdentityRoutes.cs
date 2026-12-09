@@ -28,7 +28,7 @@ public static class IdentityRoutes
   {
     var group = app.MapGroup("/v1/auth")
         .WithTags("Identity")
-        .RequireRateLimiting("auth");
+        .RequireRequestRateLimit(RequestRateLimit.Auth);
 
     group.MapGet(
         "/csrf",
@@ -51,7 +51,7 @@ public static class IdentityRoutes
             IHostEnvironment environment,
             CancellationToken ct) =>
         {
-          if (!ConfigurationRoutes.Read(config, environment).RegistrationEnabled)
+          if (!ConfigurationRoutes.IsRegistrationEnabled(config, environment))
           {
             return ApiErrors.Problem(403, "registration_disabled", "Registration is not available.");
           }

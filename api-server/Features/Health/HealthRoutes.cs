@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http.HttpResults;
 using Npgsql;
+using Senzy.Api.Infrastructure.RateLimiting;
 
 namespace Senzy.Api.Features.Health;
 
@@ -32,6 +33,13 @@ public static class HealthRoutes
           {
             await using var command = dataSource.CreateCommand("SELECT 1");
             await command.ExecuteScalarAsync(cancellationToken);
+
+            var rateLimiter = services.GetService<RedisRequestRateLimiter>();
+            if (rateLimiter is not null && !await rateLimiter.IsReadyAsync(cancellationToken))
+            {
+              return TypedResults.Problem("The rate limit store is unavailable.", statusCode: 503);
+            }
+
             return TypedResults.Ok(new ReadinessResponse("ready"));
           }
           catch (Exception error) when (error is NpgsqlException or TimeoutException)

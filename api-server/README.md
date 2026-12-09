@@ -50,7 +50,7 @@ See the [unified backend architecture](../docs/BACKEND_ARCHITECTURE.md) for auth
 | Method and route | Owner | Availability and behavior |
 | --- | --- | --- |
 | `GET /health` | Health | All environments; process liveness, service name, and UTC timestamp. |
-| `GET /health/ready` | Health | All environments; runs `SELECT 1`, returns 200 or 503 Problem Details. |
+| `GET /health/ready` | Health | All environments; checks PostgreSQL and the rate-limit Redis instance when configured. Returns 200 or 503 Problem Details. |
 | `GET /openapi/v1.json` | OpenAPI | Development only; contract document. |
 | `GET /v1/config` | Configuration | Public client feature flags. |
 | `GET /v1/auth/csrf` | Identity | Issues the antiforgery request token used by cookie clients. |
@@ -334,7 +334,7 @@ Write outbox records with the payment transaction and publish them after commit.
 
 The worker claims a bounded batch using database coordination and an expiring lease, delivers outside the claim transaction, then records the outcome. A crash after delivery but before acknowledgement can deliver an event twice, so consumers deduplicate by event ID. Retry transient failures with backoff, retain failed messages for inspection/replay, and monitor oldest-message age. Do not promise exactly-once delivery. A future broker replaces the delivery destination without changing payment commit ownership.
 
-Add Redis for measured caching or rate-limit needs, and Kafka when throughput or consumer separation warrants it. Neither is authoritative for balances, payment state, or idempotency. Keep API instances stateless; the current in-memory banking stub is development-only and is not a production persistence design.
+The API can share request limits through Redis. PostgreSQL owns balances, payment state, and idempotency. Consider a broker when measured throughput or consumer separation warrants it. Keep API instances stateless; the current in-memory banking stub is development-only and is not a production persistence design.
 
 ## Testing approach
 
@@ -360,6 +360,14 @@ The root `pnpm test` command runs available TypeScript workspace tests and the .
 The multi-stage [Dockerfile](Dockerfile) restores/builds with the SDK image and publishes into the ASP.NET runtime image. The root `.dockerignore` restricts the build context to backend inputs and excludes local settings and build output. [Compose](../infra/compose.yaml) starts the API after PostgreSQL becomes healthy, overrides `ConnectionStrings__Postgres` to use `Host=postgres;Port=5432`, and probes `/health/ready` for API health. Host-side development uses `localhost:5433` from `appsettings.Development.json`.
 
 Compose currently runs in Development and publishes only to loopback, making sandbox endpoints and OpenAPI available locally. Rebuild after source changes; containers do not hot-reload. Stopping or recreating containers preserves the bind-mounted PostgreSQL files and Data Protection key volume but clears the in-memory banking stub. Run migrations explicitly before starting a release; API replicas do not migrate themselves.
+
+### Verify two API replicas locally
+
+Run `python3 infra/verify-two-replica.py` from the repository root. The script builds two API instances behind a loopback-only proxy at `http://127.0.0.1:4401`. It applies migrations to an isolated PostgreSQL database and checks both replicas through the proxy. Set `SENZY_REPLICA_PORT` to use a different port. The script removes its containers and test volumes when it exits.
+
+Both replicas set `DataProtection__KeyPath` to the same mounted key directory. They use one Redis instance for authentication, payment, and telemetry request limits. PostgreSQL stores identity security stamps, idempotency results, payments, and ledger records. Database concurrency limits and connection pools apply per process.
+
+Set `ConnectionStrings__RateLimitRedis` on each replica to use shared rate limits. A configured replica returns `503` if it cannot check the shared budget. Set `ReverseProxy__KnownProxy` to the address of the proxy peer. The proxy must replace client-supplied forwarding headers. Set `Features__SandboxBanking=false` on Development replicas to disable banking and funding routes while the provider keeps its state in memory.
 
 ## Implementation sequence
 
