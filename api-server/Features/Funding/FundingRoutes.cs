@@ -12,7 +12,7 @@ public static class FundingRoutes
   {
     var group = app.MapGroup("/v1/funding-transfers")
         .RequireAuthorization()
-        .RequireRateLimiting("payments")
+        .RequireRequestRateLimit(RequestRateLimit.Payments)
         .WithTags("Sandbox funding");
 
     group.MapGet(

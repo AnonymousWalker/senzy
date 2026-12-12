@@ -8,19 +8,19 @@ public sealed record ClientConfiguration(
 
 public static class ConfigurationRoutes
 {
-  public static ClientConfiguration Read(IConfiguration configuration, IHostEnvironment environment) =>
-      new(
-          environment.IsDevelopment() && configuration.GetValue("Features:Registration", true),
-          configuration.GetValue("Features:Activity", true),
-          configuration.GetValue("Features:Telemetry", true),
-          environment.IsDevelopment());
+  public static bool IsRegistrationEnabled(IConfiguration configuration, IHostEnvironment environment) =>
+      environment.IsDevelopment() && configuration.GetValue("Features:Registration", true);
 
-  public static void MapConfigurationRoutes(this WebApplication app)
+  public static void MapConfigurationRoutes(this WebApplication app, bool sandboxBankingEnabled)
   {
     app.MapGet(
         "/v1/config",
         (IConfiguration config, IHostEnvironment environment) =>
-            TypedResults.Ok(Read(config, environment)))
+            TypedResults.Ok(new ClientConfiguration(
+                IsRegistrationEnabled(config, environment),
+                config.GetValue("Features:Activity", true),
+                config.GetValue("Features:Telemetry", true),
+                sandboxBankingEnabled)))
         .AllowAnonymous()
         .WithName("GetClientConfiguration")
         .WithTags("Configuration");

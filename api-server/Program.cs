@@ -6,10 +6,12 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.BearerToken;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using System.Diagnostics;
+using System.Net;
 using System.Text.Json.Serialization;
 using System.Threading.RateLimiting;
 using Senzy.Api.Common;
@@ -31,10 +33,14 @@ using Senzy.Modules.Ledger;
 using Senzy.Modules.Wallets;
 using Senzy.Api.Infrastructure.Outbox;
 using Senzy.Api.Infrastructure.Persistence;
+using Senzy.Api.Infrastructure.RateLimiting;
 using Senzy.Infrastructure.Transactions;
 using Senzy.Infrastructure.Banking;
 
 var builder = WebApplication.CreateBuilder(args);
+
+var sandboxBankingEnabled = builder.Environment.IsDevelopment()
+    && builder.Configuration.GetValue("Features:SandboxBanking", true);
 
 builder.Services.AddOpenApi();
 builder.Services.Configure<StubBankingOptions>(builder.Configuration.GetSection("Banking:Stub"));
@@ -154,6 +160,16 @@ if (workersEnabled)
 
 builder.Services.AddAuthorization();
 
+var proxyAddress = builder.Configuration["ReverseProxy:KnownProxy"];
+IPAddress? knownProxy = null;
+if (!string.IsNullOrWhiteSpace(proxyAddress) && !IPAddress.TryParse(proxyAddress, out knownProxy))
+{
+  throw new InvalidOperationException("ReverseProxy:KnownProxy must be an IP address.");
+}
+
+// Disable the middleware options used by ASPNETCORE_FORWARDEDHEADERS_ENABLED.
+builder.Services.PostConfigure<ForwardedHeadersOptions>(options => options.ForwardedHeaders = ForwardedHeaders.None);
+
 var origins = builder.Configuration.GetSection("AllowedOrigins").Get<string[]>()
     ?? ["http://localhost:5173", "http://localhost:4001", "http://localhost:8081"];
 
@@ -163,6 +179,12 @@ builder.Services.AddCors(options =>
             .AllowAnyHeader()
             .AllowAnyMethod()
             .AllowCredentials()));
+
+var redisOptions = RedisRequestRateLimiter.Configure(builder.Configuration.GetConnectionString("RateLimitRedis"));
+if (redisOptions is not null)
+{
+  builder.Services.AddSingleton(_ => new RedisRequestRateLimiter(redisOptions, builder.Configuration));
+}
 
 builder.Services.AddRateLimiter(options =>
 {
@@ -186,35 +208,12 @@ builder.Services.AddRateLimiter(options =>
             QueueProcessingOrder = QueueProcessingOrder.OldestFirst
           }));
 
-  options.AddPolicy("auth", context =>
-      RateLimitPartition.GetFixedWindowLimiter(
-          context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-          _ => new FixedWindowRateLimiterOptions
-          {
-            PermitLimit = builder.Configuration.GetValue("RateLimits:AuthPermitLimit", 30),
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0
-          }));
-
-  options.AddPolicy("telemetry", context =>
-      RateLimitPartition.GetFixedWindowLimiter(
-          context.User.Identity?.Name ?? "unknown",
-          _ => new FixedWindowRateLimiterOptions
-          {
-            PermitLimit = 60,
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0
-          }));
-
-  options.AddPolicy("payments", context =>
-      RateLimitPartition.GetFixedWindowLimiter(
-          context.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value ?? "unknown",
-          _ => new FixedWindowRateLimiterOptions
-          {
-            PermitLimit = builder.Configuration.GetValue("RateLimits:PaymentsPermitLimit", 60),
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0
-          }));
+  foreach (var policy in new[] { RequestRateLimit.Auth, RequestRateLimit.Telemetry, RequestRateLimit.Payments })
+  {
+    options.AddPolicy(policy.Name, context => redisOptions is null
+        ? policy.LocalPartition(context, builder.Configuration)
+        : RateLimitPartition.GetNoLimiter(policy.Name));
+  }
 
   options.OnRejected = async (context, _) =>
       await ApiErrors.Problem(429, "rate_limited", "Too many requests. Try again shortly.")
@@ -228,6 +227,21 @@ if (args.Contains("--migrate"))
   await using var scope = app.Services.CreateAsyncScope();
   await scope.ServiceProvider.GetRequiredService<SenzyDbContext>().Database.MigrateAsync();
   return;
+}
+
+if (knownProxy is not null)
+{
+  var forwarding = new ForwardedHeadersOptions
+  {
+    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto,
+    ForwardLimit = 1
+  };
+  forwarding.KnownIPNetworks.Clear();
+  forwarding.KnownProxies.Clear();
+  forwarding.KnownProxies.Add(knownProxy.IsIPv4MappedToIPv6 ? knownProxy.MapToIPv4() : knownProxy);
+  app.UseWhen(
+      context => context.Connection.RemoteIpAddress is not null,
+      branch => branch.UseForwardedHeaders(forwarding));
 }
 
 app.Use(async (context, next) =>
@@ -310,11 +324,16 @@ app.Use(async (context, next) =>
   await next(context);
 });
 
+if (app.Services.GetService<RedisRequestRateLimiter>() is { } sharedRateLimits)
+{
+  app.Use(sharedRateLimits.EnforceAsync);
+}
+
 app.UseRateLimiter();
 app.UseAuthorization();
 
 app.MapHealthRoutes();
-app.MapConfigurationRoutes();
+app.MapConfigurationRoutes(sandboxBankingEnabled);
 app.MapIdentityRoutes();
 app.MapProfileRoutes();
 app.MapActivityRoutes();
@@ -326,6 +345,10 @@ app.MapOperationsRoutes();
 if (app.Environment.IsDevelopment())
 {
   app.MapOpenApi();
+}
+
+if (sandboxBankingEnabled)
+{
   app.MapBankingRoutes();
   app.MapFundingRoutes();
 }
