@@ -48,6 +48,7 @@ public static class HealthRoutes
           }
         })
         .WithName("GetReadiness")
+        .ProducesProblem(StatusCodes.Status503ServiceUnavailable)
         .WithTags("Health");
   }
 }

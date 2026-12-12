@@ -54,5 +54,7 @@ internal static class RequestRateLimitMetadata
 {
   public static TBuilder RequireRequestRateLimit<TBuilder>(this TBuilder builder, RequestRateLimit limit)
       where TBuilder : IEndpointConventionBuilder =>
-      builder.WithMetadata(limit).RequireRateLimiting(limit.Name);
+      builder.WithMetadata(limit)
+          .RequireRateLimiting(limit.Name)
+          .ProducesProblem(StatusCodes.Status503ServiceUnavailable);
 }

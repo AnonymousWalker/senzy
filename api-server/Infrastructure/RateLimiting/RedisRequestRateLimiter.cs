@@ -10,6 +10,9 @@ internal sealed class RedisRequestRateLimiter(
     IConfiguration configuration) : IDisposable
 {
   private const int TimeoutMs = 1000;
+  private const int WindowMs = 60_000;
+  private const int ReadinessKeyTtlMs = 1_000;
+  private const string KeyPrefix = "senzy:rate-limit:v1";
   private static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(TimeoutMs);
 
   private const string AcquireScript = """
@@ -18,7 +21,7 @@ internal sealed class RedisRequestRateLimiter(
         return 0
       end
       if count == 0 then
-        redis.call('SET', KEYS[1], 1, 'PX', 60000)
+        redis.call('SET', KEYS[1], 1, 'PX', ARGV[2])
       else
         redis.call('INCR', KEYS[1])
       end
@@ -49,14 +52,16 @@ internal sealed class RedisRequestRateLimiter(
     if (policy?.Partition(context) is { } partition)
     {
       var partitionHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(partition)));
-      var key = $"senzy:rate-limit:v1:{policy.Name}:{partitionHash}";
+      var key = $"{KeyPrefix}:{policy.Name}:{partitionHash}";
 
-      RedisResult result;
+      bool acquired;
       try
       {
-        result = await connection.GetDatabase()
-            .ScriptEvaluateAsync(AcquireScript, [key], [policy.PermitLimit(configuration)])
-            .WaitAsync(Timeout, context.RequestAborted);
+        acquired = await TryAcquireAsync(
+            key,
+            policy.PermitLimit(configuration),
+            WindowMs,
+            context.RequestAborted);
       }
       catch (Exception error) when (error is RedisException or TimeoutException)
       {
@@ -65,7 +70,7 @@ internal sealed class RedisRequestRateLimiter(
         return;
       }
 
-      if ((int)result == 0)
+      if (!acquired)
       {
         await ApiErrors.Problem(429, "rate_limited", "Too many requests. Try again shortly.")
             .ExecuteAsync(context);
@@ -78,15 +83,27 @@ internal sealed class RedisRequestRateLimiter(
 
   public async Task<bool> IsReadyAsync(CancellationToken cancellationToken)
   {
+    var key = $"{KeyPrefix}:health:{Guid.NewGuid():N}";
     try
     {
-      await connection.GetDatabase().PingAsync().WaitAsync(Timeout, cancellationToken);
-      return true;
+      return await TryAcquireAsync(key, 1, ReadinessKeyTtlMs, cancellationToken);
     }
     catch (Exception error) when (error is RedisException or TimeoutException)
     {
       return false;
     }
+  }
+
+  private async Task<bool> TryAcquireAsync(
+      RedisKey key,
+      int permitLimit,
+      int keyTtlMs,
+      CancellationToken cancellationToken)
+  {
+    var result = await connection.GetDatabase()
+        .ScriptEvaluateAsync(AcquireScript, [key], [permitLimit, keyTtlMs])
+        .WaitAsync(Timeout, cancellationToken);
+    return (int)result == 1;
   }
 
   public void Dispose() => connection.Dispose();

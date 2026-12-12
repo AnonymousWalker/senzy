@@ -12,6 +12,7 @@ from uuid import uuid4
 
 
 AUTH_LIMIT = 12
+TELEMETRY_LIMIT = 60
 AMOUNT_MINOR = 1_234
 
 
@@ -84,6 +85,16 @@ def cookies_from(headers, cookies):
     for cookie in headers.get_all("Set-Cookie", []):
         cookies.load(cookie)
     return {"Cookie": "; ".join(f"{name}={morsel.value}" for name, morsel in cookies.items())}
+
+
+def csrf_cookie_is_secure(response_headers):
+    cookies = SimpleCookie()
+    for line in response_headers.splitlines():
+        name, _, value = line.strip().partition(":")
+        if name.lower() == "set-cookie":
+            cookies.load(value.strip())
+    require("senzy.csrf" in cookies, "Expected a CSRF cookie in the response")
+    return bool(cookies["senzy.csrf"]["secure"])
 
 
 def check_replica_flows(edge):
@@ -172,23 +183,43 @@ def check_replica_flows(edge):
     return bob
 
 
+def check_telemetry_limit(edge, bob):
+    event = {"event": "activity_viewed", "screen": "activity"}
+    started = time.monotonic()
+    for index in range(TELEMETRY_LIMIT):
+        replica = ("a", "b")[index % 2]
+        edge.request(replica, "POST", "/v1/telemetry", status=202, body=event, headers=bob)
+    for replica in ("a", "b"):
+        edge.request(replica, "POST", "/v1/telemetry", status=429, code="rate_limited", body=event, headers=bob)
+    require(time.monotonic() - started < 60, "Telemetry quota check crossed its full time window")
+    print("One telemetry budget limited the same actor across both replicas", flush=True)
+
+
 def check_trusted_proxy(compose):
-    # Nginx sees this caller as 127.0.0.1, which has a separate quota from the host caller.
-    compose("exec", "-T", "edge", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/v1/auth/csrf")
-    print("Nginx forwarded a second client into a separate auth rate-limit partition", flush=True)
+    result = compose(
+        "exec", "-T", "edge", "wget", "-S", "-O", "/dev/null",
+        "http://127.0.0.1:8081/v1/auth/csrf", capture=True,
+    )
+    require(csrf_cookie_is_secure(result.stderr), "Trusted HTTPS forwarding did not set a Secure cookie")
+    print("Nginx forwarded a second client IP and an HTTPS scheme the API trusted", flush=True)
 
 
 def check_untrusted_peer(compose):
     for index in range(AUTH_LIMIT + 1):
+        response_headers = ("--dump-header", "-") if index == 0 else ()
         result = compose(
             "exec", "-T", "api-a", "curl", "--silent", "--show-error", "--max-time", "10",
             "--output", "/dev/null", "--write-out", "%{http_code}",
             "--header", f"X-Forwarded-For: 198.51.100.{index + 1}",
+            "--header", "X-Forwarded-Proto: https", *response_headers,
             "http://api-b:8080/v1/auth/csrf", capture=True,
         )
         expected = "429" if index == AUTH_LIMIT else "200"
-        require(result.stdout == expected, f"Untrusted peer auth request expected {expected}, got {result.stdout}")
-    print("Direct requests from an untrusted Compose peer could not forge an auth rate-limit identity", flush=True)
+        actual = result.stdout.splitlines()[-1]
+        require(actual == expected, f"Untrusted peer auth request expected {expected}, got {actual}")
+        if index == 0:
+            require(not csrf_cookie_is_secure(result.stdout), "Untrusted HTTPS header set a Secure cookie")
+    print("The API ignored forwarded IP and scheme from an untrusted peer", flush=True)
 
 
 def check_redis_recovery(compose, edge, bob):
@@ -201,6 +232,26 @@ def check_redis_recovery(compose, edge, bob):
     for replica in ("a", "b"):
         wait_for_available(lambda: edge.request(replica, "GET", "/v1/payments/", headers=bob))
     print("Both replicas failed closed during a Redis outage and recovered after restart", flush=True)
+
+
+def check_redis_write_denial(compose, edge, bob):
+    def redis(*args):
+        return compose("exec", "-T", "redis", "redis-cli", "-e", *args, capture=True).stdout.strip()
+
+    _, maxmemory = redis("CONFIG", "GET", "maxmemory").splitlines()
+    require(redis("CONFIG", "GET", "maxmemory-policy").splitlines()[-1] == "noeviction",
+            "Write-denial test requires Redis noeviction")
+    require(redis("CONFIG", "SET", "maxmemory", "1") == "OK", "Could not set Redis maxmemory")
+    try:
+        require(redis("PING") == "PONG", "Redis was unreachable during the write-denial test")
+        for replica in ("a", "b"):
+            edge.request(replica, "GET", "/health")
+            edge.request(replica, "GET", "/v1/payments/", status=503, code="service_unavailable", headers=bob)
+            edge.request(replica, "GET", "/health/ready", status=503, code="service_unavailable")
+    finally:
+        require(redis("CONFIG", "SET", "maxmemory", maxmemory) == "OK", "Could not restore Redis maxmemory")
+    check_ready(edge)
+    print("Both replicas reported unready while Redis answered PING but refused quota writes", flush=True)
 
 
 def main():
@@ -219,9 +270,11 @@ def main():
         compose("up", "--detach", "--no-build", "--wait", "--wait-timeout", "90")
         check_ready(edge)
         bob = check_replica_flows(edge)
+        check_telemetry_limit(edge, bob)
         check_trusted_proxy(compose)
         check_untrusted_peer(compose)
         check_redis_recovery(compose, edge, bob)
+        check_redis_write_denial(compose, edge, bob)
     except Exception:
         compose("ps", "--all", check=False)
         compose("logs", "--tail", "25", "migrate", "api-a", "api-b", "edge", check=False)
